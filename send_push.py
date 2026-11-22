@@ -242,6 +242,9 @@ def filter_mine(all_evs, p):
                 e['online'], e['loc'] = True, 'Онлайн'
             if o.get('cancelled'):
                 e['cancelled'] = True
+            mv = o.get('moved')
+            if mv and mv.get('date') and mv.get('from') and mv.get('to'):
+                e['start'], e['end'] = f"{mv['date']}T{mv['from']}:00", f"{mv['date']}T{mv['to']}:00"
         out.append(e)
     return sorted(out, key=lambda x: x['start'])
 

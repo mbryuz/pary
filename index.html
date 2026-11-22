@@ -222,6 +222,8 @@ button.danger.arm{background:var(--bad);color:#fff}
 .oved{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;background:var(--bg);border-radius:12px;padding:10px 12px}
 .oved label{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600}
 .oved input[type=text]{flex:1;min-width:180px;background:var(--card)}
+.movebox{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:13px;font-weight:600;width:100%}
+.movebox input{background:var(--card);width:auto}
 .dayhw{padding:10px 16px 12px;border-top:1px solid var(--line);background:var(--bg)}
 .dayhw .lbl{font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-bottom:2px}
 .dayhw .hw{padding:5px 0;border:0}
@@ -569,6 +571,11 @@ function applyOv(e, o){
   const c = { ...e, ov: o };
   if (o.online) { c.online = true; c.loc = 'Онлайн'; c.geo = null; }
   if (o.cancelled) c.cancelled = true;
+  if (o.moved && o.moved.date && o.moved.from && o.moved.to) {   // перенос: пара показывается в новый день/время
+    c.origStart = e.start; c.origEnd = e.end;
+    c.start = `${o.moved.date}T${o.moved.from}:00`; c.end = `${o.moved.date}T${o.moved.to}:00`;
+    c.movedFrom = ymd(e.start);
+  }
   return c;
 }
 function filterMine(all, an, p){
@@ -1599,6 +1606,7 @@ function renderList(){
       if (absent) flags.push('<span class="flag bad">Пропуск</span>');
       if (e.siteCancelled) flags.push('<span class="flag bad">Отменено</span>');
       else if (o.cancelled) flags.push('<span class="flag bad">Отменено (моя пометка)</span>');
+      if (e.movedFrom) flags.push(`<span class="flag">Перенесено с ${esc(fmtShort(e.movedFrom))} (моя пометка)</span>`);
       if (o.online) flags.push('<span class="flag">Онлайн (моя пометка)</span>');
       if (o.note) flags.push(`<span class="flag note">📝 ${esc(o.note)}</span>`);
       if (e.timeCh) flags.push('<span class="flag">Время изменено</span>');
@@ -1617,7 +1625,12 @@ function renderList(){
           <label><input type="checkbox" data-f="online" ${o.online ? 'checked' : ''}> Онлайн</label>
           <label><input type="checkbox" data-f="cancelled" ${o.cancelled ? 'checked' : ''}> Отменена</label>
           ${dt(e.start) < now && (isLesson(e.type) || e.mine) ? `<label><input type="checkbox" data-f="absent" ${absent ? 'checked' : ''}> Пропустил</label>` : ''}
-          <input type="text" data-f="note" placeholder="Заметка: аудитория, перенос…" value="${esc(o.note || '')}">
+          <div class="movebox">Перенести на
+            <input type="date" data-f="mdate" value="${esc(o.moved ? o.moved.date : '')}">
+            <input type="time" data-f="mfrom" value="${esc(o.moved ? o.moved.from : hm(e.origStart || e.start))}">–<input type="time" data-f="mto" value="${esc(o.moved ? o.moved.to : hm(e.origEnd || e.end))}">
+            ${o.moved ? '<button type="button" data-mvclear="1">Вернуть на место</button>' : ''}
+          </div>
+          <input type="text" data-f="note" placeholder="Заметка: аудитория…" value="${esc(o.note || '')}">
           <button class="primary" data-ovsave="${e.ok}">Сохранить</button>
           ${e.ov ? `<button data-ovclear="${e.ok}">Убрать пометку</button>` : ''}
           ${e.mine ? `<button class="danger" data-mdel="${e.mine}" data-mdate="${e.mineDate}" data-mrep="${e.repeat ? 1 : ''}">${e.repeat ? 'Удалить это занятие' : 'Удалить занятие'}</button>${e.repeat ? `<button class="danger" data-mdelall="${e.mine}">Удалить все повторы</button>` : ''}` : ''}
@@ -1668,8 +1681,14 @@ document.addEventListener('click', async e => {
     }
     return;
   }
-  const t = e.target.closest('[data-del],[data-ov],[data-ovsave],[data-ovclear],[data-mdel],[data-mdelall]');
+  const t = e.target.closest('[data-del],[data-ov],[data-ovsave],[data-ovclear],[data-mdel],[data-mdelall],[data-mvclear]');
   if (!t) return;
+  if (t.dataset.mvclear) {           // снять перенос, остальные пометки оставить
+    const k = t.closest('[data-ovbox]').dataset.ovbox;
+    editingOv = null;
+    await backend.update({ ['ov.' + k + '.moved']: DEL });
+    return;
+  }
   if (t.dataset.mdel || t.dataset.mdelall) {   // удаление своего занятия — сразу, с кнопкой «Вернуть»
     editingOv = null;
     if (t.dataset.mdelall || !t.dataset.mrep) {
@@ -1692,9 +1711,14 @@ document.addEventListener('click', async e => {
   } else if (t.dataset.ovsave) {
     const box = t.closest('.oved');
     const o = { online: box.querySelector('[data-f=online]').checked, cancelled: box.querySelector('[data-f=cancelled]').checked, note: box.querySelector('[data-f=note]').value.trim() };
+    const md = box.querySelector('[data-f=mdate]').value, mf = box.querySelector('[data-f=mfrom]').value, mt = box.querySelector('[data-f=mto]').value;
+    if (md && mf && mt) {
+      if (mt <= mf) { toast('Время конца должно быть позже начала'); return; }
+      o.moved = { date: md, from: mf, to: mt };
+    }
     const ab = box.querySelector('[data-f=absent]');
     editingOv = null;
-    const patch = { ['ov.' + t.dataset.ovsave]: (o.online || o.cancelled || o.note) ? o : DEL };
+    const patch = { ['ov.' + t.dataset.ovsave]: (o.online || o.cancelled || o.note || o.moved) ? o : DEL };
     if (ab) patch['absent.' + t.dataset.ovsave] = ab.checked ? true : DEL;
     await backend.update(patch);
   } else if (t.dataset.ovclear) {
