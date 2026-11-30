@@ -1439,20 +1439,21 @@ function renderSummary(){
     if (!e.cancelled && dt(e.end) <= now && (isLesson(e.type) || e.mine)) { s.past++; if ((profile.absent || {})[e.ok]) s.abs++; }
     if (e.cancelled || dt(e.end) <= now) continue;
     s.rest.push(e);
+    s.days.add(ymd(e.start));   // любой оставшийся день: пары, зачёты, КР, показы работ
     const k = ctrlKind(e.type);
     if (k) s.ctrl.push({ k, d: ymd(e.start), exam: /экзам/i.test(e.type), retake: isRetake(e.type) });
-    if (isLesson(e.type)) { s.days.add(ymd(e.start)); s.pairs++; if (!s.next) s.next = e.start; }
+    if (isLesson(e.type)) { s.pairs++; if (!s.next) s.next = e.start; }
   }
   allHw().filter(h => (isKrHw(h) || isExamHw(h)) && !h.done && h.due >= todayStr()).forEach(h => {
     const s = map.get(h.subject);
-    if (s) s.ctrl.push(isExamHw(h) ? { k: 'zach', d: h.due, exam: true, hw: true } : { k: 'kr', d: h.due, test: true });
+    if (s) { s.days.add(h.due); s.ctrl.push(isExamHw(h) ? { k: 'zach', d: h.due, exam: true, hw: true } : { k: 'kr', d: h.due, test: true }); }
   });
   const rows = [...map.values()].sort((a,b) => (b.days.size - a.days.size) || a.name.localeCompare(b.name, 'ru'));
   $('sumList').innerHTML = rows.map(s => {
     const n = s.days.size, open = openSubj.has(s.name);
     const ctrl = [...new Map(s.ctrl.sort((a,b) => a.d.localeCompare(b.d)).map(c => [c.k + c.d + (c.test || '') + (c.exam || '') + (c.retake || ''), c])).values()]
       .map(c => `<span class="chip${c.k === 'kr' ? ' kr' : ''}${c.retake ? ' re' : ''}">${c.retake ? 'пересдача' : c.k === 'zach' ? (c.exam ? 'экзамен' : 'зачёт') : c.test ? 'тест' : 'КР'} ${fmtShort(c.d)}</span>`).join('');
-    const sub = n ? `${pluralPair(s.pairs)} · следующее ${fmtShort(ymd(s.next))}` : (s.rest.length ? 'занятия закончились, остался контроль' : 'занятия закончились');
+    const sub = s.pairs ? `${pluralPair(s.pairs)} · следующее ${fmtShort(ymd(s.next))}` : (n ? 'занятия закончились, остался контроль' : 'занятия закончились');
     let list = '';
     if (open) {
       list = s.rest.length ? `<div class="slist">${s.rest.map(e => {
