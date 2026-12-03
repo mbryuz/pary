@@ -633,6 +633,8 @@ const fk = t => ctrlKind(t) ? (isRetake(t) ? 're' : ctrlKind(t)) : null;
 const isExamHw = h => h.kind === 'exam';
 const isKrHw = h => h.kind === 'kr' || (!h.kind && h.test);
 const isLesson = t => /лекц|семинар|практ|сам\. работа|лаборатор/i.test(t||'');
+// Итоговая аттестация: в счётчики «пар» не входит
+const isAttest = t => /консультац|показ работ|пересдач|зач[её]т|экзам/i.test(t||'');
 
 // ================= Состояние =================
 let backend, user = null, profile = null, unwatch = null;
@@ -1383,12 +1385,13 @@ function renderStats(){
   const mon = mondayOf(today), sun = addDays(mon, 6);
   const ahead = live.filter(e => dt(e.start) > now);
   const hw = allHw();
-  const inWeek = live.filter(e => ymd(e.start) >= mon && ymd(e.start) <= sun).length;
+  const inWeek = live.filter(e => ymd(e.start) >= mon && ymd(e.start) <= sun && !isAttest(e.type)).length;
+  const pairsAhead = ahead.filter(e => !isAttest(e.type)).length;
   const zach = ahead.filter(e => ctrlKind(e.type) === 'zach' && !isRetake(e.type)).length + hw.filter(h => isExamHw(h) && !h.done && h.due >= today).length;
   const retakes = ahead.filter(e => fk(e.type) === 're').length;
   const kr = ahead.filter(e => fk(e.type) === 'kr').length + hw.filter(h => isKrHw(h) && !h.done && h.due >= today).length;
   $('stats').innerHTML = `<div class="stat"><b>${inWeek}</b><span>пар на этой неделе</span></div>
-    <div class="stat"><b>${ahead.length}</b><span>пар до конца семестра</span></div>
+    <div class="stat"><b>${pairsAhead}</b><span>пар до конца семестра</span></div>
     <div class="stat exam"><b>${zach}</b><span>зачётов и экзаменов${retakes ? ` · +${retakes} ${plural(retakes, 'пересдача', 'пересдачи', 'пересдач').replace(/^\d+ /, '')}` : ''}</span></div>
     <div class="stat exam"><b>${kr}</b><span>КР и тестов впереди</span></div>
     <div class="stat"><b>${hw.filter(h => !h.done && !isAutoHw(h)).length}</b><span>открытых ДЗ</span></div>`;
