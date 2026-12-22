@@ -172,6 +172,7 @@ input:focus,select:focus{outline:2px solid var(--accent);outline-offset:-1px}
 .gsel.mid{background:var(--warn-bg);border-color:var(--warn);color:var(--warn)}
 .gsel.fail{background:var(--bad-bg);border-color:var(--bad);color:var(--bad)}
 .gsel option{background:var(--card);color:var(--ink)}
+.sum summary .gbcnt{text-align:right}
 .gbtabs{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
 .gbrow{display:grid;grid-template-columns:1fr auto;gap:2px 12px;padding:10px 0;border-top:1px solid var(--line);align-items:center}
 .gbrow .gbn{font-weight:700}
@@ -775,10 +776,13 @@ function renderGradebook(){
   if (!sems.includes(gbSem)) gbSem = SEMK;
   const rowsOf = k => { const m = {}; for (const [h, f] of Object.entries(finals[k] || {})) m[h] = { n: f.n, t: '' }; return Object.entries({ ...m, ...(terms[k] || {}) }).sort((a, b) => a[1].n.localeCompare(b[1].n, 'ru')); };
   const avg = list => list.length ? (list.reduce((a, g) => a + GPA[g], 0) / list.length).toFixed(2).replace('.', ',') : '';
-  const given = k => rowsOf(k).map(([h]) => finalOf(h, k)).filter(Boolean);
+  const given = k => rowsOf(k).map(([h, r]) => ({ g: finalOf(h, k), t: r.t })).filter(x => x.g);
+  // средний балл отдельно по зачётам и экзаменам
+  const avgs = list => [['зачёт', 'зачёты'], ['экзамен', 'экзамены'], ['', 'прочее']]
+    .map(([type, label]) => [label, avg(list.filter(x => x.t === type).map(x => x.g))]).filter(([, v]) => v).map(([label, v]) => `<span style="white-space:nowrap">${label} <b>${v}</b></span>`).join(' · ');
   const rows = rowsOf(gbSem), got = given(gbSem), every = sems.flatMap(given), wasOpen = !!box.querySelector('#gbBox[open]');
   box.innerHTML = `<details class="panel sum" id="gbBox"${wasOpen ? ' open' : ''}>
-    <summary><h2>Зачётка</h2><span class="cnt">сдано ${got.filter(isPassed).length} из ${rows.length}${got.length ? ` · средний балл <b>${avg(got)}</b>` : ''}</span></summary>
+    <summary><h2>Зачётка</h2><span class="cnt gbcnt">сдано ${got.filter(x => isPassed(x.g)).length} из ${rows.length}${got.length ? `<br>средний балл: ${avgs(got)}` : ''}</span></summary>
     ${sems.length > 1 ? `<div class="gbtabs">${sems.map(k => `<button data-gbsem="${k}" class="${k === gbSem ? 'on' : ''}">${semTitle(k)}</button>`).join('')}</div>` : ''}
     ${rows.map(([h, r]) => {
       const gk = gradeKey(h, gbSem), s = gradeSum(gk), past = gbSem !== SEMK;
@@ -787,7 +791,7 @@ function renderGradebook(){
         <div class="gbs">${sub}${hintHtml(h, gbSem, r.n)}</div>
         ${past ? `<details class="gbmore" data-gbmore="${gbSem}|${h}"${openGb.has(gbSem + '|' + h) ? ' open' : ''}><summary>баллы и заметки</summary>${gradesBlock(gk)}${noteBlock(h)}</details>` : ''}</div>`;
     }).join('') || '<div class="sm">Предметы появятся, когда загрузится расписание.</div>'}
-    <div class="sm" style="margin-top:10px">A = 5 · B = 4,5 · C = 4 · D = 3,5 · E = 3 · F = 0, не сдано.${sems.length > 1 && every.length ? ` Средний балл за всё время: <b>${avg(every)}</b>.` : ''}</div>
+    <div class="sm" style="margin-top:10px">A = 5 · B = 4,5 · C = 4 · D = 3,5 · E = 3 · F = 0, не сдано.${sems.length > 1 && every.length ? ` Средний балл за всё время: ${avgs(every)}.` : ''}</div>
   </details>`;
   box.querySelectorAll('[data-gbmore]').forEach(d => d.ontoggle = () => d.open ? openGb.add(d.dataset.gbmore) : openGb.delete(d.dataset.gbmore));
 }
@@ -1378,6 +1382,7 @@ function buildMain(){
   <div id="gbook"></div>
   <details class="panel sum" id="sumBox">
     <summary><h2>Сводка по предметам</h2><span class="cnt">сколько учебных дней осталось</span></summary>
+    <div class="sm">Отменённые занятия не учитываются.</div>
     <div id="sumList"></div>
   </details>
   <details class="panel sum" id="addBox">
@@ -1546,12 +1551,12 @@ function renderStats(){
   const mon = mondayOf(today), sun = addDays(mon, 6);
   const ahead = live.filter(e => dt(e.start) > now);
   const hw = allHw();
-  const inWeek = live.filter(e => ymd(e.start) >= mon && ymd(e.start) <= sun && !isAttest(e.type)).length;
+  const inWeek = live.filter(e => dt(e.start) > now && ymd(e.start) <= sun && !isAttest(e.type)).length;
   const pairsAhead = ahead.filter(e => !isAttest(e.type)).length;
   const zach = ahead.filter(e => ctrlKind(e.type) === 'zach' && !isRetake(e.type)).length + hw.filter(h => isExamHw(h) && !h.done && h.due >= today).length;
   const retakes = ahead.filter(e => fk(e.type) === 're').length;
   const kr = ahead.filter(e => fk(e.type) === 'kr').length + hw.filter(h => isKrHw(h) && !h.done && h.due >= today).length;
-  $('stats').innerHTML = `<div class="stat"><b>${inWeek}</b><span>пар на этой неделе</span></div>
+  $('stats').innerHTML = `<div class="stat"><b>${inWeek}</b><span>пар до конца недели</span></div>
     <div class="stat"><b>${pairsAhead}</b><span>пар до конца семестра</span></div>
     <div class="stat exam"><b>${zach}</b><span>зачётов и экзаменов${retakes ? ` · +${retakes} ${plural(retakes, 'пересдача', 'пересдачи', 'пересдач').replace(/^\d+ /, '')}` : ''}</span></div>
     <div class="stat exam"><b>${kr}</b><span>КР и тестов впереди</span></div>
