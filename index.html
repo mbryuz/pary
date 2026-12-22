@@ -164,6 +164,20 @@ input:focus,select:focus{outline:2px solid var(--accent);outline-offset:-1px}
 .gitem b{text-align:right}
 .gadd{display:grid;grid-template-columns:2fr 80px 1fr auto;gap:6px}
 @media (max-width:560px){ .grades .gmax{grid-template-columns:1fr} .gadd{grid-template-columns:1fr 80px} .gadd select,.gadd button{grid-column:auto} }
+.gsel{font-weight:800;padding:6px 8px;border-radius:10px;min-width:64px}
+.gsel.good{background:color-mix(in srgb,var(--ok) 16%,transparent);border-color:var(--ok);color:var(--ok)}
+.gsel.mid{background:var(--warn-bg);border-color:var(--warn);color:var(--warn)}
+.gsel.fail{background:var(--bad-bg);border-color:var(--bad);color:var(--bad)}
+.gsel option{background:var(--card);color:var(--ink)}
+.gbtabs{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.gbrow{display:grid;grid-template-columns:1fr auto;gap:2px 12px;padding:10px 0;border-top:1px solid var(--line);align-items:center}
+.gbrow .gbn{font-weight:700}
+.gbrow .gsel{grid-row:1/3;grid-column:2}
+.gbrow .gbs{grid-column:1;font-size:12px;color:var(--muted)}
+.gbrow .gbmore{grid-column:1/-1}
+.gbrow .gbmore summary{display:inline;font-size:12px;color:var(--muted);text-decoration:underline dotted}
+.ghint{font-size:12px;font-weight:700;padding:2px 8px;margin-left:4px;color:var(--accent)}
+.gfin{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .steps{margin:6px 0 0;padding-left:20px;display:grid;gap:6px;font-size:13px;color:var(--ink)}
 .flag.mine{background:var(--accent-soft);color:var(--accent)}
 .absn{color:var(--bad);font-weight:700}
@@ -388,6 +402,16 @@ function applyPatch(obj, patch){
   }
   return obj;
 }
+// Личное (оценки, баллы, заметки, пропуски) лежит в private/{uid}: его читает только владелец.
+// Профиль users/{uid} виден партнёру в «Совместном режиме», поэтому там этих данных быть не должно.
+const PRIV = ['grades', 'notes', 'absent', 'finals', 'terms'];
+const isMap = v => v && typeof v === 'object' && !Array.isArray(v);
+function deepMerge(a, b){
+  const out = { ...a };
+  for (const [k, v] of Object.entries(b)) out[k] = isMap(v) && isMap(out[k]) ? deepMerge(out[k], v) : v;
+  return out;
+}
+const pickPriv = o => Object.fromEntries(PRIV.filter(k => o[k] !== undefined).map(k => [k, o[k]]));
 const LOCAL = /^(file|data):$/.test(location.protocol) || new URLSearchParams(location.search).has('local');
 
 function localBackend(){
@@ -412,7 +436,7 @@ async function firebaseBackend(){
   let db;
   try { db = F.initializeFirestore(fapp, { localCache: F.persistentLocalCache({ tabManager: F.persistentMultipleTabManager() }) }); }
   catch { db = F.getFirestore(fapp); }
-  let ref;
+  let ref, pref, privOk = false;   // privOk — правило доступа к private/{uid} настроено, можно писать туда
   return {
     async signIn(){
       const p = new A.GoogleAuthProvider(); p.setCustomParameters({ prompt: 'select_account' });
@@ -427,14 +451,59 @@ async function firebaseBackend(){
     onUser: f => A.onAuthStateChanged(auth, f),
     watch(uid, f){
       ref = F.doc(db, 'users', uid);
-      return F.onSnapshot(ref, s => f(s.exists() ? s.data() : {}), e => { console.error(e); setStatus('err', 'нет доступа к базе (' + e.code + ')'); });
+      pref = F.doc(db, 'private', uid);
+      const flag = 'priv-ok-' + uid;
+      let pub = null, priv = null, last = null, moving = false;
+      privOk = false;
+      const emit = () => {
+        if (pub === null || priv === null) return;
+        const merged = deepMerge(pub, deepMerge(priv, pickPriv(pub))), s = JSON.stringify(merged);
+        if (s !== last) { last = s; f(merged); }
+        move();
+      };
+      // старые баллы, заметки и пропуски переезжают из профиля одной операцией: либо всё, либо ничего
+      const move = async () => {
+        const old = pickPriv(pub);
+        if (!privOk || moving || !Object.keys(old).length) return;
+        moving = true;
+        try {
+          const b = F.writeBatch(db);
+          b.set(pref, old, { merge: true });
+          b.update(ref, Object.fromEntries(Object.keys(old).map(k => [k, F.deleteField()])));
+          await b.commit();
+          for (const k of Object.keys(old)) delete pub[k];
+          moving = false;
+        } catch (e) { console.warn('private', e); }   // не вышло — данные остаются в профиле, повтор при следующем открытии
+      };
+      const un1 = F.onSnapshot(ref, s => { pub = s.exists() ? s.data() : {}; emit(); }, e => { console.error(e); setStatus('err', 'нет доступа к базе (' + e.code + ')'); });
+      const un2 = F.onSnapshot(pref, { includeMetadataChanges: true }, s => {
+        if (!s.metadata.fromCache) { privOk = true; ls.set(flag, 1); } else if (ls.get(flag)) privOk = true;
+        priv = s.exists() ? s.data() : {}; emit();
+      }, e => { console.warn('private', e.code); privOk = false; ls.set(flag, 0); priv = {}; emit(); });   // правила ещё нет — работаем по-старому
+      return () => { un1(); un2(); };
     },
     watchOther(uid, f, onErr){
       return F.onSnapshot(F.doc(db, 'users', uid), s => s.exists() ? f(s.data()) : onErr({ code: 'not-found' }), onErr);
     },
     setWidget: (tok, data) => F.setDoc(F.doc(db, 'widgets', tok), data),
     delWidget: tok => F.deleteDoc(F.doc(db, 'widgets', tok)),
-    async update(patch){
+    async update(full){
+      const patch = {}, mine = {};
+      for (const [k, v] of Object.entries(full)) (privOk && PRIV.includes(k.split('.')[0]) ? mine : patch)[k] = v;
+      const jobs = [];
+      if (Object.keys(mine).length) {
+        const o = {};
+        for (const [path, v] of Object.entries(mine)) {
+          const parts = path.split('.'), key = parts.pop(); let x = o;
+          for (const q of parts) x = x[q] ??= {};
+          x[key] = v === DEL ? F.deleteField() : v;
+        }
+        jobs.push(F.setDoc(pref, o, { merge: true }));
+      }
+      if (Object.keys(patch).length) jobs.push(this.updateProfile(patch));
+      await Promise.all(jobs);
+    },
+    async updateProfile(patch){
       const p = {}; for (const [k,v] of Object.entries(patch)) p[k] = v === DEL ? F.deleteField() : v;
       try { await F.updateDoc(ref, p); }
       catch (e) { if (e.code === 'not-found') await F.setDoc(ref, applyPatch({}, patch), { merge: true }); else throw e; }
@@ -636,6 +705,92 @@ const isLesson = t => /лекц|семинар|практ|сам\. работа|
 // Итоговая аттестация: в счётчики «пар» не входит
 const isAttest = t => /консультац|показ работ|пересдач|зач[её]т|экзам/i.test(t||'');
 
+// ================= Итоговые оценки A–F =================
+// profile.finals[семестр][ключ предмета] = { n, g: 'A'…'F', c }; profile.terms[семестр][ключ] = { n, t } — список предметов,
+// чтобы прошлые семестры оставались в зачётке, когда их уже нет в расписании.
+// Баллы для среднего — п. 9 Положения СПбГУ (приказ № 7293/1 от 20.07.2018), одинаковы для зачётов и экзаменов.
+const GPA = { A: 5, B: 4.5, C: 4, D: 3.5, E: 3, F: 0 };
+const LETTERS = [[90, 'A'], [80, 'B'], [70, 'C'], [61, 'D'], [50, 'E'], [0, 'F']];
+const SEMK = SEM.from.slice(5, 7) === '09' ? SEM.from.slice(0, 4) + '-1' : (+SEM.from.slice(0, 4) - 1) + '-2';   // учебный год и номер семестра
+const semTitle = k => { const y = +k.slice(0, 4); return `${k.endsWith('-1') ? 'Осень' : 'Весна'} ${y}/${pad((y + 1) % 100)}`; };
+// первый семестр сайта хранит баллы просто по предмету, дальше — отдельно по семестрам
+const gradeKey = (hk, sem) => sem === '2026-1' ? hk : hk + '_' + sem.replace('-', '_');
+const finalOf = (hk, sem = SEMK) => (((profile.finals || {})[sem] || {})[hk] || {}).g || '';
+const isPassed = g => !!g && g !== 'F';
+const isShow = t => /показ работ/i.test(t || '');
+// Предмет сдан — будущие пересдачи и показы работ после них не нужны
+function hidePassed(list){
+  const now = new Date(), firstRe = new Map();
+  for (const e of list) if (isRetake(e.type) && !e.cancelled && !firstRe.has(e.name)) firstRe.set(e.name, e.start);
+  return list.filter(e => dt(e.end) <= now || !isPassed(finalOf(hash(e.name)))
+    || !(isRetake(e.type) || (isShow(e.type) && firstRe.has(e.name) && e.start >= firstRe.get(e.name))));
+}
+let lastTerms = '';
+function syncTerms(mineAll){
+  const list = mineAll.filter(e => ymd(e.start) >= SEM.from && ymd(e.start) <= SEM.to);   // в кеше может лежать прошлый семестр
+  if (!list.length || groupError) return;
+  const want = {}, cur = (profile.terms || {})[SEMK] || {}, patch = {};
+  for (const e of list) {
+    if (e.mine && !ctrlKind(e.type)) continue;      // свои кружки и встречи в зачётку не попадают
+    const k = hash(e.name), w = want[k] ??= { n: e.name, t: '' };
+    if (/экзам/i.test(e.type)) w.t = 'экзамен'; else if (ctrlKind(e.type) === 'zach' && !w.t) w.t = 'зачёт';
+  }
+  for (const [k, w] of Object.entries(want)) if (!cur[k] || cur[k].n !== w.n || cur[k].t !== w.t) patch[`terms.${SEMK}.${k}`] = w;
+  for (const k of Object.keys(cur)) if (!want[k] && !finalOf(k) && !gradeSum(gradeKey(k, SEMK)).any && !(profile.notes || {})[k]) patch[`terms.${SEMK}.${k}`] = DEL;
+  const s = JSON.stringify(patch);
+  if (s === '{}' || s === lastTerms) return;
+  lastTerms = s; backend.update(patch);
+}
+// Какая буква выходит по внесённым баллам (null — баллов пока не хватает)
+function hintOf(gk){
+  const s = gradeSum(gk);
+  if (!s.max || !s.items.length || (s.maxExam && !s.items.some(([, i]) => i.k === 'exam'))) return null;
+  const pct = s.total / s.max * 100;
+  return { g: LETTERS.find(([m]) => pct >= m - 1e-9)?.[1] || 'F', pct };
+}
+function finalSelect(hk, sem, name){
+  const g = finalOf(hk, sem), cls = !g ? '' : g === 'F' ? ' fail' : 'AB'.includes(g) ? ' good' : ' mid';
+  return `<select class="gsel${cls}" data-final="${hk}" data-sem="${sem}" data-name="${esc(name)}" aria-label="Итоговая оценка: ${esc(name)}"><option value="">—</option>${Object.keys(GPA).map(x => `<option ${x === g ? 'selected' : ''}>${x}</option>`).join('')}</select>`;
+}
+function hintHtml(hk, sem, name){
+  const h = hintOf(gradeKey(hk, sem)), g = finalOf(hk, sem);
+  if (!h || g === h.g) return '';
+  return `<button class="ghint" data-fset="${h.g}" data-hk="${hk}" data-sem="${sem}" data-name="${esc(name)}" title="Поставить эту оценку">по баллам ${h.g} (${Math.floor(h.pct + 1e-9)}%)${g ? '' : ' — поставить'}</button>`;
+}
+async function setFinal(hk, sem, name, g){
+  const before = ((profile.finals || {})[sem] || {})[hk], path = `finals.${sem}.${hk}`;
+  const hides = sem === SEMK && isPassed(g) && events.some(e => e.name === name && isRetake(e.type) && !e.cancelled && dt(e.end) > new Date());
+  await backend.update({ [path]: g ? { n: name, g, c: Date.now() } : DEL });
+  if (hides) toast('Сдано! Пересдачу скрыл', () => backend.update({ [path]: before || DEL }));
+}
+let gbSem = SEMK; const openGb = new Set();
+function renderGradebook(){
+  const box = $('gbook'); if (!box) return;
+  if (document.activeElement && document.activeElement.matches('#gbook textarea, #gbook input, #gbook select')) return;   // не мешаем вводить
+  const terms = profile.terms || {}, finals = profile.finals || {};
+  const sems = [...new Set([SEMK, ...Object.keys(terms), ...Object.keys(finals).filter(k => Object.keys(finals[k]).length)])].sort();
+  if (!sems.includes(gbSem)) gbSem = SEMK;
+  const rowsOf = k => { const m = {}; for (const [h, f] of Object.entries(finals[k] || {})) m[h] = { n: f.n, t: '' }; return Object.entries({ ...m, ...(terms[k] || {}) }).sort((a, b) => a[1].n.localeCompare(b[1].n, 'ru')); };
+  const avg = list => list.length ? (list.reduce((a, g) => a + GPA[g], 0) / list.length).toFixed(2).replace('.', ',') : '';
+  const given = k => rowsOf(k).map(([h]) => finalOf(h, k)).filter(Boolean);
+  const rows = rowsOf(gbSem), got = given(gbSem), every = sems.flatMap(given), wasOpen = !!box.querySelector('#gbBox[open]');
+  box.innerHTML = `<details class="panel sum" id="gbBox"${wasOpen ? ' open' : ''}>
+    <summary><h2>Зачётка</h2><span class="cnt">сдано ${got.filter(isPassed).length} из ${rows.length}${got.length ? ` · средний балл <b>${avg(got)}</b>` : ''}</span></summary>
+    ${sems.length > 1 ? `<div class="gbtabs">${sems.map(k => `<button data-gbsem="${k}" class="${k === gbSem ? 'on' : ''}">${semTitle(k)}</button>`).join('')}</div>` : ''}
+    ${rows.map(([h, r]) => {
+      const gk = gradeKey(h, gbSem), s = gradeSum(gk), past = gbSem !== SEMK;
+      const sub = [r.t, s.any ? `баллы ${fmtPts(s.total)}${s.max ? ' / ' + fmtPts(s.max) : ''}` : ''].filter(Boolean).join(' · ');
+      return `<div class="gbrow"><div class="gbn">${esc(shortName(r.n))}</div>${finalSelect(h, gbSem, r.n)}
+        <div class="gbs">${sub}${hintHtml(h, gbSem, r.n)}</div>
+        ${past ? `<details class="gbmore" data-gbmore="${gbSem}|${h}"${openGb.has(gbSem + '|' + h) ? ' open' : ''}><summary>баллы и заметки</summary>${gradesBlock(gk)}${noteBlock(h)}</details>` : ''}</div>`;
+    }).join('') || '<div class="sm">Предметы появятся, когда загрузится расписание.</div>'}
+    <div class="sm" style="margin-top:10px">A = 5 · B = 4,5 · C = 4 · D = 3,5 · E = 3 · F = 0, не сдано.${sems.length > 1 && every.length ? ` Средний балл за всё время: <b>${avg(every)}</b>.` : ''}</div>
+  </details>`;
+  box.querySelectorAll('[data-gbmore]').forEach(d => d.ontoggle = () => d.open ? openGb.add(d.dataset.gbmore) : openGb.delete(d.dataset.gbmore));
+}
+const noteBlock = nk => `<div class="snote"><div class="lbl">Заметки по предмету</div>
+        <textarea data-note="${nk}" rows="3" placeholder="Почта преподавателя, ссылка на чат, критерии оценки…">${esc((profile.notes || {})[nk] || '')}</textarea></div>`;
+
 // ================= Состояние =================
 let backend, user = null, profile = null, unwatch = null;
 let all = [], an = null, events = [], loadedGid = null, groupError = null;
@@ -696,8 +851,10 @@ function route(){
     if (!all.length) { app.innerHTML = `<div class="empty">${groupError ? 'Не удалось загрузить расписание: ' + esc(groupError) : 'Загружаю расписание группы…'}</div>`; view = null; return; }
     return showChoices();
   }
-  events = filterMine(all, an, profile);
-  buildCalendar(events);
+  const mineAll = filterMine(all, an, profile);
+  buildCalendar(mineAll);
+  events = hidePassed(mineAll);
+  syncTerms(mineAll);
   if (!backend.local && user.displayName && profile.name !== user.displayName) backend.update({ name: user.displayName });
   syncPartner();
   syncReminders();
@@ -926,7 +1083,7 @@ function showPartner(){
       <div style="margin-top:12px">${!linked ? '' : ok ? `<div class="found"><span>✅ Связано с <b>${esc(partnerProfile.name || 'партнёром')}</b>${partnerProfile.group ? ' · группа ' + esc(partnerProfile.group.name) : ''}</span><button id="pUnlink">Отвязать</button></div>`
         : `<div class="found"><span>⏳ Ждём, когда второй человек введёт твой код у себя.</span><button id="pUnlink">Отменить</button></div>`}</div>
     </section>
-    <p class="sm">Партнёр видит только расписание, домашку и пометки — изменить у тебя ничего не может. Отвязать можно в любой момент.</p>`;
+    <p class="sm">Партнёр видит только расписание, домашку и пометки к парам. Оценки, баллы, заметки по предметам и пропуски ему не передаются. Изменить у тебя ничего не может. Отвязать можно в любой момент.</p>`;
   $('back').onclick = () => { forced = null; route(); };
   $('copyCode').onclick = async () => { try { await navigator.clipboard.writeText(user.uid); $('copyCode').textContent = 'Скопировано'; } catch { $('myCode').select(); } };
   $('pSave').onclick = async () => {
@@ -1177,7 +1334,7 @@ function showChoices(){
 // ================= Главный экран =================
 function showMain(){
   if (view !== 'main' || !$('list')) buildMain();
-  renderBanner(); renderHw(); renderNext(); renderStats(); renderYear(); renderSummary(); renderBar(); fillLessonSubjects(); fillSearchHints(); renderList();
+  renderBanner(); renderHw(); renderNext(); renderStats(); renderYear(); renderGradebook(); renderSummary(); renderBar(); fillLessonSubjects(); fillSearchHints(); renderList();
 }
 function buildMain(){
   view = 'main';
@@ -1215,6 +1372,7 @@ function buildMain(){
   </section>
   <div class="stats" id="stats"></div>
   <div id="year"></div>
+  <div id="gbook"></div>
   <details class="panel sum" id="sumBox">
     <summary><h2>Сводка по предметам</h2><span class="cnt">сколько учебных дней осталось</span></summary>
     <div id="sumList"></div>
@@ -1465,12 +1623,11 @@ function renderSummary(){
           <span>${hm(e.start)}–${hm(e.end)} · <b class="stype">${esc(e.type)}</b>${e.online ? ' · онлайн' : e.loc ? ' · ' + esc(e.loc.replace(/^.*?,\s*(?=[^,]*$)/, 'ауд. ')) : ''}${e.ov && e.ov.note ? ' · 📝 ' + esc(e.ov.note) : ''}</span></div>`;
       }).join('')}</div>` : '<div class="slist sm">Больше занятий нет</div>';
       const nk = hash(s.name);
-      list = gradesBlock(nk) + `<div class="snote"><div class="lbl">Заметки по предмету</div>
-        <textarea data-note="${nk}" rows="3" placeholder="Почта преподавателя, ссылка на чат, критерии оценки…">${esc((profile.notes || {})[nk] || '')}</textarea></div>` + list;
+      list = `<div class="snote gfin"><div class="lbl">Итоговая оценка</div>${finalSelect(nk, SEMK, s.name)}${hintHtml(nk, SEMK, s.name)}</div>` + gradesBlock(gradeKey(nk, SEMK)) + noteBlock(nk) + list;
     }
     const absTxt = s.past ? ` · пропусков ${s.abs} из ${s.past}` : '';
-    const gs = gradeSum(hash(s.name));
-    const noteMark = ((profile.notes || {})[hash(s.name)] ? ' 📝' : '') + (gs.any ? ` <span class="gbadge">${fmtPts(gs.total)}${gs.max ? ' / ' + fmtPts(gs.max) : ''}</span>` : '');
+    const gs = gradeSum(gradeKey(hash(s.name), SEMK)), fin = finalOf(hash(s.name));
+    const noteMark = (fin ? ` <span class="gbadge">${fin}</span>` : '') + ((profile.notes || {})[hash(s.name)] ? ' 📝' : '') + (gs.any ? ` <span class="gbadge">${fmtPts(gs.total)}${gs.max ? ' / ' + fmtPts(gs.max) : ''}</span>` : '');
     return `<div class="srow${n || s.rest.length ? '' : ' done'}${open ? ' open' : ''}" data-subj="${esc(s.name)}"><div class="sn">${esc(s.name.replace(/ - продвинутый уровень/, ''))}${noteMark} <span class="arr">${open ? '▴' : '▾'}</span></div>
       <div class="big">${n}<small>${plural(n,'день','дня','дней').replace(/^\d+ /, '')}</small></div>
       <div class="sd">${sub}<span class="${s.abs ? 'absn' : ''}">${absTxt}</span>${ctrl ? '<br>' + ctrl : ''}</div>${list}</div>`;
@@ -1669,6 +1826,10 @@ document.addEventListener('click', async e => {
   }
   const he = e.target.closest('[data-hwedit],[data-hwcancel]');
   if (he) { editingHw = he.dataset.hwedit || null; renderHw(); return; }
+  const gs = e.target.closest('[data-gbsem]');
+  if (gs) { gbSem = gs.dataset.gbsem; renderGradebook(); return; }
+  const fs = e.target.closest('[data-fset]');
+  if (fs) { await setFinal(fs.dataset.hk, fs.dataset.sem, fs.dataset.name, fs.dataset.fset); return; }
   const gb = e.target.closest('[data-gadd],[data-gdel]');
   if (gb) {                          // баллы: добавить / удалить запись
     const gk = gb.dataset.gk || gb.dataset.gadd;
@@ -1740,6 +1901,7 @@ document.addEventListener('submit', async e => {   // сохранение от�
 document.addEventListener('change', e => {
   const id = e.target.dataset && e.target.dataset.hw;
   if (id) backend.update({ ['hw.' + id + '.done']: e.target.checked });
+  if (e.target.dataset && e.target.dataset.final) { const d = e.target.dataset, v = e.target.value; e.target.blur(); setFinal(d.final, d.sem, d.name, v); return; }   // итоговая оценка
   const gm = e.target.dataset && e.target.dataset.gmax;    // максимум баллов за семинары / экзамен
   if (gm) { const v = parseFloat(String(e.target.value).replace(',', '.')); backend.update({ ['grades.' + e.target.dataset.gk + '.' + gm]: isNaN(v) ? DEL : v }); }
   const nk = e.target.dataset && e.target.dataset.note;   // заметка к предмету сохраняется, когда уходишь из поля

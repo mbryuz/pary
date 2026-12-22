@@ -212,6 +212,39 @@ def group_events(gid):
         return json.loads(cached['events']) if cached else None
 
 
+# ---------- сданные предметы (как hidePassed на сайте) ----------
+SEMK = f'{SEM_FROM[:4]}-1' if SEM_FROM[5:7] == '09' else f'{int(SEM_FROM[:4]) - 1}-2'
+
+
+def load_finals(uid, p):
+    """Итоговые оценки текущего семестра: private/{uid}, а до переезда — из профиля."""
+    out = {}
+    try:
+        snap = db.collection('private').document(uid).get()
+        if snap.exists:
+            out.update(((snap.to_dict() or {}).get('finals') or {}).get(SEMK) or {})
+    except Exception as e:
+        print('finals fail', uid[:6], e)
+    out.update((p.get('finals') or {}).get(SEMK) or {})
+    return out
+
+
+def hide_passed(evs, finals):
+    """Предмет сдан — будущие пересдачи и показы работ после них не нужны."""
+    first_re = {}
+    for e in evs:
+        if re.search('пересдач', e['type'], re.I) and not e['cancelled']:
+            first_re.setdefault(e['name'], e['start'])
+
+    def keep(e):
+        g = (finals.get(jhash(e['name'])) or {}).get('g')
+        if msk(e['end']) <= NOW or not g or g == 'F':
+            return True
+        show = re.search('показ работ', e['type'], re.I) and e['name'] in first_re and e['start'] >= first_re[e['name']]
+        return not (re.search('пересдач', e['type'], re.I) or show)
+    return [e for e in evs if keep(e)]
+
+
 # ---------- «мои пары» (как filterMine на сайте) ----------
 def filter_mine(all_evs, p):
     opt, teach, ov = p.get('opt') or {}, p.get('teach') or {}, p.get('ov') or {}
@@ -433,6 +466,7 @@ for doc in docs:
         evs = my_events(p)
         if evs is None:
             continue
+        evs = hide_passed(evs, load_finals(doc.id, p))
         stats['pushes'] += send_pushes(doc, p, evs)
         if p.get('widgetToken'):
             stats['widgets'] += 1 if update_widget(doc.id, p, evs, partner_block(doc.id, p)) else 0
