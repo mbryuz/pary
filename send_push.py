@@ -3,7 +3,8 @@
 Запускается GitHub Actions каждые 15 минут и работает без участия сайта:
   1. берёт расписание группы с timetable.spbu.ru (API, при сбое — страницы сайта), кеширует на час в Firestore;
   2. применяет выбор пользователя (элективы, преподаватели, пометки, свои занятия) — та же логика, что на сайте;
-  3. рассылает пуши ровно за 24 часа до КР/зачёта/экзамена/пересдачи и до срока ДЗ;
+  3. рассылает пуши за 24 часа до КР/зачёта/экзамена/пересдачи и до срока ДЗ; GitHub часто запускает скрипт
+     с опозданием на часы, поэтому пропущенное отправляется позже, пока событие не началось;
   4. обновляет сводку для виджета (widgets/{токен}).
 
 Секреты репозитория: FIREBASE_SA (JSON служебного аккаунта), VAPID_PRIVATE (base64url, 32 байта).
@@ -313,29 +314,37 @@ def all_hw(p):
 
 
 # ---------- напоминания ----------
+def day_word(d):
+    """«Завтра» или «Сегодня»: опоздавшее напоминание может уйти уже в день события."""
+    return 'Сегодня' if d == TODAY else 'Завтра'
+
+
 def reminders(evs, p):
+    """at — когда пора напомнить, until — после этого напоминать уже поздно."""
     out = []
     for e in evs:
         k = fk(e['type'])
         if not k or e['cancelled']:
             continue
         label = 'пересдача' if k == 're' else 'экзамен' if re.search('экзам', e['type'], re.I) else 'зачёт' if k == 'zach' else 'контрольная'
-        at = msk(e['start']) - dt.timedelta(days=1)
-        out.append({'id': jhash('ev|' + e['ok'] + '|' + e['start']), 'at': at,
-                    'title': f"Завтра {label}: {short_name(e['name'])}",
+        start = msk(e['start'])
+        out.append({'id': jhash('ev|' + e['ok'] + '|' + e['start']), 'at': start - dt.timedelta(days=1), 'until': start,
+                    'title': f"{day_word(e['start'][:10])} {label}: {short_name(e['name'])}",
                     'body': f"{e['start'][11:16]} · {'онлайн' if e['online'] else e['loc']}"})
     for h in all_hw(p):
         if h['done'] or h.get('due', '') < TODAY:
             continue
         first = next((e for e in evs if e['name'] == h.get('subject') and e['start'][:10] == h['due'] and not e['cancelled']), None)
-        at = (msk(first['start']) if first else msk(h['due'] + 'T09:00:00')) - dt.timedelta(days=1)
-        what = 'Завтра зачёт/экзамен' if h['is_exam'] else 'Завтра тест/КР' if h['is_kr'] else 'Завтра сдать'
-        out.append({'id': jhash('hw|' + h['id'] + '|' + h['due']), 'at': at, 'title': f"{what}: {h.get('text', '')}",
+        start = msk(first['start']) if first else msk(h['due'] + 'T09:00:00')
+        what = day_word(h['due']) + (' зачёт/экзамен' if h['is_exam'] else ' тест/КР' if h['is_kr'] else ' сдать')
+        until = start if first else msk(h['due'] + 'T21:00:00')     # пары нет — напоминаем до вечера
+        out.append({'id': jhash('hw|' + h['id'] + '|' + h['due']), 'at': start - dt.timedelta(days=1), 'until': until, 'title': f"{what}: {h.get('text', '')}",
                     'body': short_name(h.get('subject', '')) + (f" · пара в {first['start'][11:16]}" if first else '')})
     t = p.get('testPush')
     if t:
         try:
-            out.append({'id': t['id'], 'at': dt.datetime.fromisoformat(t['at'].replace('Z', '+00:00')), 'title': t.get('title', 'Проверка'), 'body': t.get('body', '')})
+            at = dt.datetime.fromisoformat(t['at'].replace('Z', '+00:00'))
+            out.append({'id': t['id'], 'at': at, 'until': at + dt.timedelta(days=1), 'title': t.get('title', 'Проверка'), 'body': t.get('body', '')})
         except Exception:
             pass
     return out
@@ -349,7 +358,7 @@ def send_pushes(doc, p, evs):
     upd, n = {}, 0
     rem = reminders(evs, p)
     for r in rem:
-        if r['id'] in sent or not (NOW - dt.timedelta(hours=3) <= r['at'] <= NOW):
+        if r['id'] in sent or not (r['at'] <= NOW < r['until']):
             continue
         payload = json.dumps({'title': r['title'], 'body': r['body'], 'url': SITE, 'tag': r['id']}, ensure_ascii=False)
         for key, s in subs.items():
